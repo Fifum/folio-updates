@@ -1,0 +1,248 @@
+name: Verify a differential upgrade on macOS
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Numeric ID of the unpublished baseline release
+        required: true
+        type: string
+      from:
+        description: Installed version from the draft
+        required: true
+        type: string
+      version:
+        description: Expected latest public version
+        required: true
+        type: string
+permissions: {}
+jobs:
+  update:
+    # Only the first step receives the ephemeral job token. Drafts require push access.
+    # No checkout, third-party actions or uploaded artifacts.
+    permissions:
+      contents: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    timeout-minutes: 15
+    env:
+      DRAFT: ${{ inputs.draft }}
+      FROM: ${{ inputs.from }}
+      VERSION: ${{ inputs.version }}
+      TARGET: mac-${{ matrix.arch }}
+    steps:
+      - name: Check the draft asset and identify the public patch
+        shell: node {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const { spawnSync } = require('node:child_process')
+          const { createHash } = require('node:crypto')
+          const { DRAFT, FROM, VERSION, TARGET, EXPECTED, RUNNER_TEMP, GITHUB_REPOSITORY } = process.env
+          const win = TARGET === 'win-x64'
+          const check = (ok, message) => { if (!ok) throw Error(message) }
+          const version = /^(?:0|[1-9][0-9]{0,6})(?:\.(?:0|[1-9][0-9]{0,6})){2}$/
+          check(/^[1-9][0-9]{0,15}$/.test(DRAFT) && version.test(FROM) && version.test(VERSION), 'Invalid release inputs')
+          check(['win-x64', 'mac-arm64', 'mac-x64'].includes(TARGET), 'Invalid target')
+          check(TARGET === (process.platform === 'win32' ? 'win-' : 'mac-') + process.arch, 'Wrong host architecture')
+          check(!win || /^[a-f0-9]{64}$/i.test(EXPECTED), 'Expected installed ASAR SHA-256 is required')
+          const api = (suffix, fd) => {
+            const binary = fd !== undefined
+            const args = ['api', '--method', 'GET', 'repos/' + GITHUB_REPOSITORY + '/releases/' + suffix]
+            if (binary) args.push('-H', 'Accept: application/octet-stream')
+            // Do not put signed redirect URLs, draft metadata or credentials in public logs.
+            const result = spawnSync('gh', args, {
+              stdio: ['ignore', binary ? fd : 'pipe', 'pipe'], timeout: 180000, maxBuffer: 4*1024*1024
+            })
+            check(result.status === 0, binary ? 'Draft download failed' : 'Release metadata unavailable')
+            if (!binary) return JSON.parse(result.stdout)
+          }
+          const draft = api(DRAFT)
+          check(draft.draft === true && String(draft.id) === DRAFT, 'Expected an unpublished draft')
+          const latest = api('latest')
+          check(!latest.draft && !latest.prerelease && latest.tag_name === 'v' + VERSION, 'Unexpected latest release')
+          function asset(release, name) {
+            const hits = release.assets.filter(a => a.name === name && a.state === 'uploaded')
+            check(hits.length === 1, 'Missing release asset')
+            const a = hits[0]
+            check(/^sha256:[a-f0-9]{64}$/.test(a.digest) && Number.isSafeInteger(a.id) &&
+              Number.isSafeInteger(a.size) && a.size > 0, 'Invalid release asset metadata')
+            return { id: a.id, name, size: a.size, sha: a.digest.slice(7) }
+          }
+          const fullName = v => 'Folio-' + v + '-' + TARGET + (win ? '.exe' : '.zip')
+          const before = asset(draft, fullName(FROM))
+          const full = asset(latest, fullName(VERSION))
+          const patch = asset(latest, 'Folio-' + FROM + '-to-' + VERSION + '-' + TARGET + '.fpatch')
+          check(patch.size < full.size && patch.size <= 16*1024*1024, 'Expected a small differential release')
+          const file = path.join(RUNNER_TEMP, win ? 'baseline.exe' : 'baseline.zip')
+          const fd = fs.openSync(file, 'wx')
+          try { api('assets/' + before.id, fd) } finally { fs.closeSync(fd) }
+          check(fs.statSync(file).size === before.size &&
+            createHash('sha256').update(fs.readFileSync(file)).digest('hex') === before.sha, 'Draft digest mismatch')
+          fs.writeFileSync(path.join(RUNNER_TEMP, 'delta-check.json'), JSON.stringify({
+            patch: patch.name, digest: patch.sha, bytes: patch.size, fullBytes: full.size
+          }), { flag: 'wx' })
+          console.log('Baseline asset verified by SHA-256 for', TARGET, FROM)
+      - name: Install the unmodified draft app in a fresh profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/Applications"
+          current="$HOME/Applications/Folio.app"
+          test ! -e "$current" && test ! -L "$current" || exit 1
+          /usr/bin/ditto -x -k "$RUNNER_TEMP/baseline.zip" "$HOME/Applications"
+          /usr/bin/codesign --verify --deep --strict "$current"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$current/Contents/Info.plist")" = "$FROM"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$current/Contents/Info.plist")" = local.tradefolio.desktop
+      - name: Confirm differential delivery, install through the UI and verify the restart
+        shell: node {0}
+        run: |
+          const fs = require('node:fs')
+          const { join } = require('node:path')
+          const { createHash } = require('node:crypto')
+          const { spawn, spawnSync } = require('node:child_process')
+          const { setTimeout: wait } = require('node:timers/promises')
+          const { FROM, VERSION, TARGET, EXPECTED, RUNNER_TEMP } = process.env
+          const expected = JSON.parse(fs.readFileSync(join(RUNNER_TEMP, 'delta-check.json'), 'utf8'))
+          const check = (ok, message) => { if (!ok) throw Error(message) }
+          const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+          const apps = join(process.env.HOME, 'Applications')
+          const current = join(apps, 'Folio.app')
+          const resources = join(current, 'Contents', 'Resources')
+          const exe = join(current, 'Contents', 'MacOS', 'Folio')
+          const updates = join(process.env.HOME, 'Library', 'Application Support', 'Folio Journal', 'updates')
+          function running() {
+            const pids = spawnSync('/usr/bin/pgrep', ['-x', 'Folio'], { encoding: 'utf8' })
+            if (pids.status !== 0) return 0
+            for (const id of pids.stdout.trim().split(/\s+/)) {
+              if (!/^\d+$/.test(id)) continue
+              const ps = spawnSync('/bin/ps', ['-ww', '-p', id, '-o', 'command='], { encoding: 'utf8' })
+              const line = ps.stdout?.trim()
+              if (line === exe || line?.startsWith(exe + ' ')) return Number(id)
+            }
+            return 0
+          }
+          function verifyReplacement() {
+            const backups = fs.readdirSync(apps).filter(d => d.startsWith('.Folio-update-'))
+              .map(d => join(apps, d, 'Previous', 'Folio.app')).filter(p => fs.existsSync(p))
+            check(backups.length === 1, 'Missing previous installation')
+            check(sha(join(backups[0], 'Contents', 'Resources', 'app.asar')) === original, 'Original ASAR not preserved')
+            for (const [bundle, version] of [[current, VERSION], [backups[0], FROM]]) {
+              const plist = spawnSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString',
+                join(bundle, 'Contents', 'Info.plist')], { encoding: 'utf8' })
+              check(plist.status === 0 && plist.stdout.trim() === version, 'Unexpected bundle version')
+              check(spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle]).status === 0, 'Invalid bundle signature')
+            }
+          }
+          const archive = join(resources, 'app.asar')
+          const original = sha(archive)
+          function asarVersion() {
+            const b = fs.readFileSync(archive)
+            const header = JSON.parse(b.subarray(16, 16 + b.readUInt32LE(12)))
+            const item = header.files['package.json']
+            const start = 8 + b.readUInt32LE(4) + Number(item.offset)
+            return JSON.parse(b.subarray(start, start + item.size)).version
+          }
+          function checkDownload() {
+            const entries = fs.readdirSync(updates, { withFileTypes: true })
+            check(entries.length === 1 && entries[0].isDirectory() && /^folio-/.test(entries[0].name), 'Unexpected download directories')
+            const folder = join(updates, entries[0].name)
+            const files = fs.readdirSync(folder)
+            check(files.length === 1 && files[0] === expected.patch, 'Expected a patch only, with no full package or partial files')
+            const patch = join(folder, expected.patch)
+            const info = fs.lstatSync(patch)
+            check(info.isFile() && info.size === expected.bytes && sha(patch) === expected.digest, 'Downloaded patch digest or length mismatch')
+          }
+          async function evaluate(page, expression) {
+            const ws = new WebSocket(page.webSocketDebuggerUrl)
+            try {
+              return await new Promise((resolve, reject) => {
+                const fail = () => reject(Error('Renderer communication failed'))
+                const timer = setTimeout(fail, 8000)
+                ws.onopen = () => ws.send(JSON.stringify({
+                  id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true }
+                }))
+                ws.onerror = ws.onclose = () => { clearTimeout(timer); fail() }
+                ws.onmessage = e => {
+                  const answer = JSON.parse(e.data)
+                  if (answer.id !== 1) return
+                  clearTimeout(timer)
+                  if (answer.error || answer.result?.exceptionDetails) return fail()
+                  resolve(answer.result?.result?.value)
+                }
+              })
+            } finally { ws.close() }
+          }
+          async function click(page, command) {
+            const expression = '(' + (async command => {
+              const s = await window.folio.update('status')
+              if (s.differential !== true || s.phase !== (command === 'install' ? 'ready' : 'available')) return false
+              if (!document.querySelector('dialog.update-panel[open]')) {
+                document.querySelector('.update-trigger')?.click()
+                return false
+              }
+              const button = document.querySelector('dialog.update-panel[open] [data-command=' + command + ']')
+              if (!button || button.disabled) return false
+              button.click()
+              return true
+            }).toString() + ')(' + JSON.stringify(command) + ')'
+            return evaluate(page, expression)
+          }
+          async function run() {
+            check(typeof WebSocket === 'function', 'Node with built-in WebSocket is required')
+            check(asarVersion() === FROM, 'Wrong installed baseline')
+            check(!fs.existsSync(updates) || fs.readdirSync(updates).length === 0, 'Expected a fresh profile')
+            const old = spawn(exe, ['--remote-debugging-port=9444', '--disable-gpu'], { stdio: 'ignore' })
+            old.unref()
+            let sent = false, installed = false, last
+            for (let i = 0; i < 180; i++) {
+              await wait(1000)
+              check(old.exitCode === null && !old.signalCode, 'Baseline terminated before installation')
+              const pages = await fetch('http://127.0.0.1:9444/json/list', { signal: AbortSignal.timeout(3000) })
+                .then(r => r.json()).catch(() => [])
+              const page = pages.find(t => t.type === 'page' && t.url.endsWith('index.html'))
+              if (!page) continue
+              const s = await evaluate(page, "window.folio?.update('status')")
+              if (!s) continue
+              check(s.current === FROM && s.platform === TARGET.split('-')[0], 'Unexpected baseline status')
+              if (s.phase !== last) {
+                console.log('State', s.current, s.phase, s.version, 'differential', s.differential, 'bytes', s.downloadBytes, '/', s.fullBytes)
+                last = s.phase
+              }
+              if (s.phase === 'idle' || s.phase === 'checking') continue
+              check(['available','downloading','ready'].includes(s.phase), 'Unexpected update phase')
+              check(s.version === VERSION && s.differential === true && s.downloadBytes === expected.bytes &&
+                s.fullBytes === expected.fullBytes && s.downloadBytes < s.fullBytes, 'Full fallback or wrong patch')
+              if (s.phase === 'available' && !sent) sent = await click(page, 'download')
+              if (s.phase === 'ready') {
+                check(sent && s.progress === 100, 'Did not complete a verified download')
+                checkDownload()
+                if (await click(page, 'install')) { installed = true; break }
+              }
+            }
+            check(installed, 'No differential installation confirmed')
+            for (let i = 0; i < 180; i++) {
+              await wait(1000)
+              if (old.exitCode === null && !old.signalCode) continue
+              const pid = running()
+              if (!pid || pid === old.pid) continue
+              await wait(5000)
+              check(running() === pid, 'Replacement exited')
+              check(asarVersion() === VERSION && sha(archive) !== original, 'Wrong version after restart')
+              checkDownload()
+              verifyReplacement()
+              console.log('PASS', TARGET, FROM, '->', VERSION, 'bytes downloaded:', expected.bytes,
+                'full:', expected.fullBytes, 'saved:', expected.fullBytes - expected.bytes, 'new PID:', pid)
+              return
+            }
+            throw Error('Application failed to restart')
+          }
+          run().catch(error => { console.error(error.message); process.exitCode = 1 })
