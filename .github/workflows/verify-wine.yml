@@ -293,7 +293,9 @@ jobs:
           const before=original.map(x=>fs.readFileSync(join(charts,x)))
           const app=resolve('Product/Folio.app/Contents')
           const exe=join(app,'MacOS/Folio')
-          const folio=spawn(exe,['--remote-debugging-port=9435','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND'],{stdio:'ignore'})
+          const clean={...process.env}
+          delete clean.WINEPREFIX
+          const folio=spawn(exe,['--remote-debugging-port=9435','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND'],{stdio:'ignore',env:clean})
           folio.unref()
           async function evaluate(page,expression){
             const ws=new WebSocket(page.webSocketDebuggerUrl)
@@ -338,13 +340,15 @@ jobs:
             assert.match(fs.readFileSync(join(charts,extra[0]),'utf16le'),/name=FolioBridge/)
             console.log('PASS one button, automatic folder, verified expert, original charts intact')
             const log=fs.openSync('mt.log','wx')
+            console.log('Wine launch',process.env.CPU,new Date().toISOString())
             const mt=spawn(process.env.WINE,['terminal64.exe','/portable','/config:C:\\offline.ini'],{cwd:root,stdio:['ignore',log,log]})
             mt.unref()
             let first=0,seen=false
             const folder=join(root,'MQL5/Files/Folio')
             for(let i=0;i<215;i++){
               await wait(1000)
-              if(mt.exitCode!==null)break
+              if(i%30===0)console.log('Wine timer poll',i,fs.existsSync(join(root,'logs')),fs.existsSync(join(process.env.WINEPREFIX,'system.reg')))
+              if(mt.exitCode!==null||mt.signalCode)break
               const file=fs.readdirSync(folder).find(f=>/^Folio-v1-h-unbound-\d+-offline\.heartbeat\.json$/.test(f))
               if(!file)continue
               const path=join(folder,file)
