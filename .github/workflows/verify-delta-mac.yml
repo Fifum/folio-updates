@@ -1,7 +1,13 @@
 name: Verify a differential upgrade on macOS
+run-name: Upgrade · ${{ inputs.from }} → ${{ inputs.version }} · ${{ inputs.target }}
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: Both architectures or a single standard runner if the queue is unavailable
+        type: choice
+        options: [both, arm64, arm64-macos-15, x64]
+        default: both
       draft:
         description: Numeric ID of the unpublished baseline release
         required: true
@@ -21,15 +27,11 @@ jobs:
     # No checkout, third-party actions or uploaded artifacts.
     permissions:
       contents: write
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || inputs.target == 'arm64-macos-15' && 'macos-15' || 'macos-26' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-26
-            arch: arm64
-          - os: macos-15-intel
-            arch: x64
+        arch: ${{ fromJSON(inputs.target == 'x64' && '["x64"]' || startsWith(inputs.target, 'arm64') && '["arm64"]' || '["arm64","x64"]') }}
     timeout-minutes: 15
     env:
       DRAFT: ${{ inputs.draft }}
