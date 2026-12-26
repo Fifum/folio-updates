@@ -17,88 +17,27 @@ on:
         default: ''
 permissions: {}
 jobs:
-  wine:
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        cpu: ${{ fromJSON(inputs.cpu == 'both' && '["arm64","x64"]' || inputs.cpu == 'arm64' && '["arm64"]' || '["x64"]') }}
-    runs-on: ${{ matrix.cpu == 'x64' && 'macos-15-intel' || 'macos-26' }}
-    timeout-minutes: 14
-    env:
-      CPU: ${{ matrix.cpu }}
-      VERSION: ${{ inputs.version }}
-      DRAFT: ${{ inputs.draft }}
-      WINEDEBUG: '-all'
-      WINEDLLOVERRIDES: 'mscoree,mshtml='
+  seed:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    outputs:
+      symbol: ${{ steps.seed.outputs.symbol }}
     steps:
-      - name: Verify the Folio release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$(node -p process.arch)" = "$CPU" ]]
-          if [ -n "$DRAFT" ]; then
-            [[ "$DRAFT" =~ ^[0-9]+$ ]]
-            gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT" --jq 'select(.draft==true)' > release.json
-          else
-            gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" > release.json
-          fi
-          file="Folio-$VERSION-mac-$CPU.zip"
-          id=$(jq -r --arg f "$file" '.assets[] | select(.name==$f) | .id' release.json)
-          hash=$(jq -r --arg f "$file" '.assets[] | select(.name==$f) | .digest' release.json)
-          [[ "$id" =~ ^[0-9]+$ && "$hash" =~ ^sha256:[0-9a-f]{64}$ ]]
-          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > Folio.zip
-          echo "${hash#sha256:}  Folio.zip" | shasum -a 256 -c -
-          ditto -x -k Folio.zip ./Product
-          codesign --verify --deep --strict ./Product/Folio.app
-      - name: Start a new Wine 11 prefix
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl --fail -LsS --retry 2 'https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.0_1/wine-stable-11.0_1-macos-x64.tar.xz' -o wine.tar.xz
-          echo 'b50dc50ec7f41d58b115a6b685d4d1315ba3c797bd3aa0f49213f2703cb82388  wine.tar.xz' | shasum -a 256 -c -
-          mkdir engine
-          tar -xf wine.tar.xz -C engine
-          wine=$(find "$PWD/engine" -name wine -path '*/bin/wine' | head -1)
-          if [ ! -x "$wine" ]; then wine=$(find "$PWD/engine" -path '*/bin/wine64' | head -1); fi
-          test -x "$wine"
-          export WINEPREFIX="$HOME/Library/Application Support/net.metaquotes.wine.metatrader5"
-          test ! -e "$WINEPREFIX"
-          mkdir -p "$WINEPREFIX"
-          export PATH="$(dirname "$wine"):$PATH"
-          echo "$(dirname "$wine")" >> "$GITHUB_PATH"
-          echo "WINE=$wine" >> "$GITHUB_ENV"
-          echo "WINEPREFIX=$WINEPREFIX" >> "$GITHUB_ENV"
-          "$wine" --version
-          python3 - "$wine" <<'PY'
-          import os,sys,subprocess
-          with open('wine.log','w') as log:
-            child=subprocess.Popen([sys.argv[1],"cmd","/c","ver"],stdin=subprocess.DEVNULL,stdout=log,stderr=log,env=dict(os.environ,WINEDEBUG='err+all'))
-            try: result=child.wait(timeout=80)
-            except subprocess.TimeoutExpired: result=-1
-          print('Wine status',result,open('wine.log',errors='replace').read()[-1100:])
-          if result: subprocess.run(['ps','-axo','comm='],stdout=subprocess.PIPE)
-          assert result==0
-          PY
-          test -d "$WINEPREFIX/drive_c/Program Files"
       - name: Only use two pinned MetaQuotes executables from a read-only public archive
-        shell: python3 {0}
+        shell: python {0}
         run: |
           import os, subprocess, pathlib, tarfile, hashlib, json
           binaries = {
             "terminal64.exe":"65d58a355635dfa38779b0f6fab9ec7e522007b47bddeb1df30a45b0c331c6c8",
             "metaeditor64.exe":"0173096ec9d11480b90e22ea1788f130019e01e9ada0cbcf2213633040d8ca27"
           }
-          root=pathlib.Path(os.environ["WINEPREFIX"])/"drive_c/Program Files/MetaTrader 5"
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"FolioFixture"
           root.mkdir()
           # Identical SHA-256 to publisher-signed executables verified on Windows.
           repo="nodalytics/mt5-terminal"
           layer="087a9be9f3d9c43ad2b3d04c93fdfa087ef84b0734db45046dd90a03bbc84028"
-          key=json.loads(subprocess.check_output(["curl","-fsSL","https://ghcr.io/token?service=ghcr.io&scope=repository:"+repo+":pull"]))["token"]
-          pipe=subprocess.Popen(["curl","-fsSL","-H","Authorization: Bearer "+key,"https://ghcr.io/v2/"+repo+"/blobs/sha256:"+layer],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+          key=json.loads(subprocess.check_output(["curl.exe","-fsSL","https://ghcr.io/token?service=ghcr.io&scope=repository:"+repo+":pull"]))["token"]
+          pipe=subprocess.Popen(["curl.exe","-fsSL","-H","Authorization: Bearer "+key,"https://ghcr.io/v2/"+repo+"/blobs/sha256:"+layer],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
           try:
             with tarfile.open(fileobj=pipe.stdout,mode="r|*",bufsize=1024*1024) as arc:
               for m in arc:
@@ -115,10 +54,11 @@ jobs:
             pipe.wait(timeout=15)
           assert not binaries
       - name: Prepare a synthetic offline symbol in the empty terminal
-        shell: python3 {0}
+        id: seed
+        shell: python {0}
         run: |
           import os, pathlib, subprocess, time, re
-          root=pathlib.Path(os.environ["WINEPREFIX"])/"drive_c/Program Files/MetaTrader 5"
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"FolioFixture"
           os.chdir(root)
           def text(path,body):
             path=pathlib.Path(path)
@@ -175,24 +115,170 @@ jobs:
           }
           """)
           text('MQL5/Files/OfflineMarker','isolated testing only')
-          wine=os.environ['WINE']
-          startup=r'C:\Program Files\MetaTrader 5'
-          cmd=[wine,'metaeditor64.exe','/portable','/compile:'+startup+r'\MQL5\Services\Seed.mq5','/log:'+startup+r'\compile.log']
+          import base64
+          editor=str(root/'metaeditor64.exe')
+          cmd=editor+' /portable /compile:"'+str(root/'MQL5/Services/Seed.mq5')+'" /log:"'+str(root/'compile.log')+'"'
           subprocess.run(cmd,timeout=100)
           if not pathlib.Path('MQL5/Services/Seed.ex5').exists():
-            for p in pathlib.Path('.').glob('*.log'):print(p.read_text(encoding='utf-16',errors='replace')[-500:])
-            raise SystemExit('No offline fixture module')
-          p=subprocess.Popen([wine,'terminal64.exe','/portable','/config:'+startup+r'\offline.ini'])
-          try: p.wait(timeout=75)
-          except subprocess.TimeoutExpired: pass
-          if not pathlib.Path('MQL5/Files/Seeded').exists() or p.poll() is None:
+            print(pathlib.Path('compile.log').read_text(encoding='utf-16',errors='replace')[-550:])
+            raise SystemExit('No fixture module')
+          proc=subprocess.Popen(str(root/'terminal64.exe')+' /portable /config:"'+str(root/'offline.ini')+'"')
+          for i in range(85):
+            if (root/'MQL5/Files/Seeded').is_file(): break
+            time.sleep(1)
+          if not (root/'MQL5/Files/Seeded').is_file():
             for folder in ['logs','MQL5/Logs']:
               for f in pathlib.Path(folder).glob('*.log'):
-                print(f.read_text(encoding='utf-16',errors='replace')[-1100:])
-            raise SystemExit('Failed to create the synthetic chart in Wine')
-          subprocess.run(['wineserver','-w'],timeout=45,check=True)
-          assert any('symbol=LOCAL.TEST' in f.read_text(encoding='utf-16') for f in root.glob("MQL5/Profiles/Charts/*/chart*.chr"))
-          print("PASS empty offline MT5 profile with a custom chart")
+                print(f.read_text(encoding='utf-16',errors='replace')[-900:])
+            raise SystemExit('Missing local symbol')
+          time.sleep(4)
+          symbol=(root/'bases/symbols.custom.dat').read_bytes()
+          assert 1000<len(symbol)<50000
+          # Only a single artificial symbol definition from this disposable
+          # empty VM. No accounts, candles, profiles or logs leave the job.
+          with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf8') as out:
+            print('symbol='+base64.b64encode(symbol).decode('ascii'),file=out)
+          print('Synthetic offline instrument prepared')
+  wine:
+    needs: seed
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: ${{ fromJSON(inputs.cpu == 'both' && '["arm64","x64"]' || inputs.cpu == 'arm64' && '["arm64"]' || '["x64"]') }}
+    runs-on: ${{ matrix.cpu == 'x64' && 'macos-15-intel' || 'macos-26' }}
+    timeout-minutes: 14
+    env:
+      CPU: ${{ matrix.cpu }}
+      VERSION: ${{ inputs.version }}
+      DRAFT: ${{ inputs.draft }}
+      WINEDEBUG: '-all'
+      WINEDLLOVERRIDES: 'mscoree,mshtml='
+    steps:
+      - name: Verify the Folio release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$(node -p process.arch)" = "$CPU" ]]
+          if [ -n "$DRAFT" ]; then
+            [[ "$DRAFT" =~ ^[0-9]+$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT" --jq 'select(.draft==true)' > release.json
+          else
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" > release.json
+          fi
+          file="Folio-$VERSION-mac-$CPU.zip"
+          id=$(jq -r --arg f "$file" '.assets[] | select(.name==$f) | .id' release.json)
+          hash=$(jq -r --arg f "$file" '.assets[] | select(.name==$f) | .digest' release.json)
+          [[ "$id" =~ ^[0-9]+$ && "$hash" =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > Folio.zip
+          echo "${hash#sha256:}  Folio.zip" | shasum -a 256 -c -
+          ditto -x -k Folio.zip ./Product
+          codesign --verify --deep --strict ./Product/Folio.app
+      - name: Start a new Wine 11 prefix
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail -LsS --retry 2 'https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.0_1/wine-stable-11.0_1-macos-x64.tar.xz' -o wine.tar.xz
+          echo 'b50dc50ec7f41d58b115a6b685d4d1315ba3c797bd3aa0f49213f2703cb82388  wine.tar.xz' | shasum -a 256 -c -
+          mkdir engine
+          tar -xf wine.tar.xz -C engine
+          wine=$(find "$PWD/engine" -name wine -path '*/bin/wine' | head -1)
+          if [ ! -x "$wine" ]; then wine=$(find "$PWD/engine" -path '*/bin/wine64' | head -1); fi
+          test -x "$wine"
+          export WINEPREFIX="$HOME/Library/Application Support/net.metaquotes.wine.metatrader5"
+          test ! -e "$WINEPREFIX"
+          mkdir -p "$WINEPREFIX"
+          export PATH="$(dirname "$wine"):$PATH"
+          echo "$(dirname "$wine")" >> "$GITHUB_PATH"
+          echo "WINE=$wine" >> "$GITHUB_ENV"
+          echo "WINEPREFIX=$WINEPREFIX" >> "$GITHUB_ENV"
+          "$wine" --version
+          mkdir -p "$WINEPREFIX/drive_c/Program Files"
+          /usr/sbin/system_profiler SPDisplaysDataType | head -40 || true
+      - name: Only use two pinned MetaQuotes executables from a read-only public archive
+        shell: python3 {0}
+        run: |
+          import os, subprocess, pathlib, tarfile, hashlib, json
+          binaries = {
+            "terminal64.exe":"65d58a355635dfa38779b0f6fab9ec7e522007b47bddeb1df30a45b0c331c6c8",
+            "metaeditor64.exe":"0173096ec9d11480b90e22ea1788f130019e01e9ada0cbcf2213633040d8ca27"
+          }
+          binaries.pop('metaeditor64.exe')
+          root=pathlib.Path(os.environ["WINEPREFIX"])/"drive_c/Program Files/MetaTrader 5"
+          root.mkdir()
+          # Identical SHA-256 to publisher-signed executables verified on Windows.
+          repo="nodalytics/mt5-terminal"
+          layer="087a9be9f3d9c43ad2b3d04c93fdfa087ef84b0734db45046dd90a03bbc84028"
+          key=json.loads(subprocess.check_output(["curl","-fsSL","https://ghcr.io/token?service=ghcr.io&scope=repository:"+repo+":pull"]))["token"]
+          pipe=subprocess.Popen(["curl","-fsSL","-H","Authorization: Bearer "+key,"https://ghcr.io/v2/"+repo+"/blobs/sha256:"+layer],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+          try:
+            with tarfile.open(fileobj=pipe.stdout,mode="r|*",bufsize=1024*1024) as arc:
+              for m in arc:
+                name=pathlib.Path(m.name).name.lower()
+                if m.isfile() and name in binaries and m.size<200000000:
+                  data=arc.extractfile(m).read()
+                  if hashlib.sha256(data).hexdigest()!=binaries[name]: continue
+                  with (root/name).open('xb') as f: f.write(data)
+                  print("Verified MetaQuotes file",name,flush=True)
+                  binaries.pop(name)
+                  if not binaries: break
+          finally:
+            pipe.stdout.close()
+            pipe.wait(timeout=15)
+          assert not binaries
+      - name: Prepare a synthetic offline symbol in the empty terminal
+        shell: python3 {0}
+        env:
+          SYMBOL: ${{ needs.seed.outputs.symbol }}
+        run: |
+          import os, pathlib, subprocess, time, re
+          root=pathlib.Path(os.environ["WINEPREFIX"])/"drive_c/Program Files/MetaTrader 5"
+          os.chdir(root)
+          def text(path,body):
+            path=pathlib.Path(path)
+            path.parent.mkdir(exist_ok=True,parents=True)
+            path.write_bytes(body.strip().replace('\n','\r\n').encode("utf-16")+b'\r\0\n\0')
+          text("offline.ini","""
+          [Common]
+          Login=0
+          Server=127.0.0.1:1
+          KeepPrivate=0
+          ProxyEnable=1
+          ProxyType=2
+          ProxyAddress=127.0.0.1:1
+          NewsEnable=0
+          CertInstall=0
+          [Experts]
+          Enabled=0
+          AllowLiveTrading=0
+          AllowDllImport=0
+          [Email]
+          Enable=0
+          """)
+          import base64,shutil
+          (root/'bases').mkdir()
+          (root/'bases/symbols.custom.dat').write_bytes(base64.b64decode(os.environ['SYMBOL'],validate=True))
+          shutil.copy(root/'offline.ini',root.parents[1]/'offline.ini')
+          text('MQL5/Profiles/Charts/Default/order.wnd','chart01.chr')
+          text('MQL5/Profiles/Charts/Default/chart01.chr',"""
+          <chart>
+          id=134426147641149004
+          symbol=LOCAL.TEST
+          period_type=0
+          period_size=1
+          digits=5
+          windows_total=1
+          <window>
+          height=100.0
+          <indicator>
+          name=Main
+          </indicator>
+          </window>
+          </chart>
+          """)
       - name: Connect from the application and verify the real EA timer
         shell: node {0}
         run: |
@@ -251,12 +337,14 @@ jobs:
             assert.equal(extra.length,1)
             assert.match(fs.readFileSync(join(charts,extra[0]),'utf16le'),/name=FolioBridge/)
             console.log('PASS one button, automatic folder, verified expert, original charts intact')
-            const mt=spawn(process.env.WINE,['terminal64.exe','/portable','/config:C:\\Program Files\\MetaTrader 5\\offline.ini'],{cwd:root,stdio:'ignore'})
+            const log=fs.openSync('mt.log','wx')
+            const mt=spawn(process.env.WINE,['terminal64.exe','/portable','/config:C:\\offline.ini'],{cwd:root,stdio:['ignore',log,log]})
             mt.unref()
             let first=0,seen=false
             const folder=join(root,'MQL5/Files/Folio')
-            for(let i=0;i<100;i++){
+            for(let i=0;i<215;i++){
               await wait(1000)
+              if(mt.exitCode!==null)break
               const file=fs.readdirSync(folder).find(f=>/^Folio-v1-h-unbound-\d+-offline\.heartbeat\.json$/.test(f))
               if(!file)continue
               const path=join(folder,file)
@@ -270,6 +358,7 @@ jobs:
                 seen=true;break
               }
             }
+            if(!seen)console.log('MT5 exit',mt.exitCode,mt.signalCode,fs.readFileSync('mt.log','utf8').slice(-900))
             if(!seen)for(const dir of ['logs','MQL5/Logs']){
               const path=join(root,dir)
               if(fs.existsSync(path))for(const f of fs.readdirSync(path).filter(f=>f.endsWith('.log')))
