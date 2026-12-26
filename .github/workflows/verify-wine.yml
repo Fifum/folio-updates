@@ -153,8 +153,9 @@ jobs:
       CPU: ${{ matrix.cpu }}
       VERSION: ${{ inputs.version }}
       DRAFT: ${{ inputs.draft }}
-      WINEDEBUG: '-all'
-      WINEDLLOVERRIDES: 'mscoree,mshtml='
+      WINEDEBUG: '-all,err+all'
+      MVK_CONFIG_LOG_LEVEL: '0'
+      WINEDLLOVERRIDES: ${{ matrix.cpu == 'x64' && 'mscoree,mshtml,winevulkan,winemenubuilder=' || 'mscoree,mshtml=' }}
     steps:
       - name: Verify the Folio release
         shell: bash
@@ -177,12 +178,19 @@ jobs:
           echo "${hash#sha256:}  Folio.zip" | shasum -a 256 -c -
           ditto -x -k Folio.zip ./Product
           codesign --verify --deep --strict ./Product/Folio.app
-      - name: Start a new Wine 11 prefix
+      - name: Prepare a clean Wine prefix
         shell: bash
         run: |
           set -euo pipefail
-          curl --fail -LsS --retry 2 'https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.0_1/wine-stable-11.0_1-macos-x64.tar.xz' -o wine.tar.xz
-          echo 'b50dc50ec7f41d58b115a6b685d4d1315ba3c797bd3aa0f49213f2703cb82388  wine.tar.xz' | shasum -a 256 -c -
+          if [[ "$CPU" == "arm64" ]]; then
+            url='11.0_1/wine-stable-11.0_1-macos-x64.tar.xz'
+            digest=b50dc50ec7f41d58b115a6b685d4d1315ba3c797bd3aa0f49213f2703cb82388
+          else
+            url='11.23/wine-devel-11.23-macos-x64.tar.xz'
+            digest=65b8b5c9a3efce2c9048e3f1210d2e16800266fd641b4ed608a74332fad23a40
+          fi
+          curl --fail -LsS --retry 2 "https://github.com/Gcenx/macOS_Wine_builds/releases/download/$url" -o wine.tar.xz
+          echo "$digest  wine.tar.xz" | shasum -a 256 -c -
           mkdir engine
           tar -xf wine.tar.xz -C engine
           wine=$(find "$PWD/engine" -name wine -path '*/bin/wine' | head -1)
@@ -198,15 +206,13 @@ jobs:
           "$wine" --version
           mkdir -p "$WINEPREFIX/drive_c/Program Files"
           /usr/sbin/system_profiler SPDisplaysDataType | head -40 || true
-      - name: Only use two pinned MetaQuotes executables from a read-only public archive
+      - name: Use only the verified terminal executable for Wine
         shell: python3 {0}
         run: |
           import os, subprocess, pathlib, tarfile, hashlib, json
           binaries = {
-            "terminal64.exe":"65d58a355635dfa38779b0f6fab9ec7e522007b47bddeb1df30a45b0c331c6c8",
-            "metaeditor64.exe":"0173096ec9d11480b90e22ea1788f130019e01e9ada0cbcf2213633040d8ca27"
+            "terminal64.exe":"65d58a355635dfa38779b0f6fab9ec7e522007b47bddeb1df30a45b0c331c6c8"
           }
-          binaries.pop('metaeditor64.exe')
           root=pathlib.Path(os.environ["WINEPREFIX"])/"drive_c/Program Files/MetaTrader 5"
           root.mkdir()
           # Identical SHA-256 to publisher-signed executables verified on Windows.
@@ -338,6 +344,8 @@ jobs:
             const extra=fs.readdirSync(charts).filter(x=>x.endsWith('.chr')&&!original.includes(x))
             assert.equal(extra.length,1)
             assert.match(fs.readFileSync(join(charts,extra[0]),'utf16le'),/name=FolioBridge/)
+            const report=msg=>fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'- '+process.env.CPU+' · '+msg+'\n')
+            report('Folio found the terminal without WINEPREFIX, installed the verified EX5 and linked a separate chart in one click. Original charts match byte for byte.')
             console.log('PASS one button, automatic folder, verified expert, original charts intact')
             const log=fs.openSync('mt.log','wx')
             console.log('Wine launch',process.env.CPU,new Date().toISOString())
@@ -359,15 +367,21 @@ jobs:
               if(s[0]==='offline'&&length>first){
                 assert.deepEqual(s,['offline',false,false])
                 console.log('PASS',process.env.CPU,'two real MT5 heartbeats, Folio reports offline, no login')
+                report('Terminal running in Wine sent two offline pulses, Folio recognized them. No login or trading.')
                 seen=true;break
               }
             }
-            if(!seen)console.log('MT5 exit',mt.exitCode,mt.signalCode,fs.readFileSync('mt.log','utf8').slice(-900))
+            if(!seen){
+              console.log('MT5 exit',mt.exitCode,mt.signalCode,fs.readFileSync('mt.log','utf8').slice(-1600))
+              console.log('Tasks',spawnSync('/bin/ps',['-axo','pid,%cpu,comm='],{encoding:'utf8'}).stdout.split('\n').filter(x=>/wine|terminal64|services\.exe|explorer\.exe|svchost/i.test(x)).slice(0,18))
+              console.log('Files',fs.readdirSync(root).slice(0,18))
+            }
             if(!seen)for(const dir of ['logs','MQL5/Logs']){
               const path=join(root,dir)
               if(fs.existsSync(path))for(const f of fs.readdirSync(path).filter(f=>f.endsWith('.log')))
                 console.log(fs.readFileSync(join(path,f),'utf16le').split('\n').filter(l=>/expert|folio|error|chart/i.test(l)).slice(-10))
             }
+            if(!seen)report('Live Wine timer was not observed. The bridge heartbeat check failed.')
             assert(seen)
           }
           run().catch(e=>{console.error(e.message);process.exitCode=1})
