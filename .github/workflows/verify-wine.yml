@@ -73,7 +73,16 @@ jobs:
           echo "WINE=$wine" >> "$GITHUB_ENV"
           echo "WINEPREFIX=$WINEPREFIX" >> "$GITHUB_ENV"
           "$wine" --version
-          "$wine" cmd /c ver
+          python3 - "$wine" <<'PY'
+          import os,sys,subprocess
+          with open('wine.log','w') as log:
+            child=subprocess.Popen([sys.argv[1],"cmd","/c","ver"],stdin=subprocess.DEVNULL,stdout=log,stderr=log,env=dict(os.environ,WINEDEBUG='err+all'))
+            try: result=child.wait(timeout=80)
+            except subprocess.TimeoutExpired: result=-1
+          print('Wine status',result,open('wine.log',errors='replace').read()[-1100:])
+          if result: subprocess.run(['ps','-axo','comm='],stdout=subprocess.PIPE)
+          assert result==0
+          PY
           test -d "$WINEPREFIX/drive_c/Program Files"
       - name: Only use two pinned MetaQuotes executables from a read-only public archive
         shell: python3 {0}
