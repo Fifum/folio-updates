@@ -1,0 +1,109 @@
+name: Package macOS releases
+run-name: Mac ${{ inputs.version }} · ${{ inputs.draft }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+      draft:
+        required: true
+        type: string
+      digest:
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+            sha: 4b70082b29acbb746d1a0d4f20290ca7f988f2c07a29a2082b2b3b88bac79b1e
+          - os: macos-15-intel
+            arch: x64
+            sha: 5f24b6b10fdc4c40ca1ff4927cc4f7f29a3743f63230a4970d10c282f5b8ab2f
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    env:
+      VERSION: ${{ inputs.version }}
+      DRAFT: ${{ inputs.draft }}
+      DIGEST: ${{ inputs.digest }}
+      ARCH: ${{ matrix.arch }}
+      ELECTRON_SHA: ${{ matrix.sha }}
+    steps:
+      - name: Fetch compiled resources from the staging draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$DRAFT" =~ ^[0-9]+$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT" --jq 'select(.draft==true) | .assets[] | select(.name=="runtime.zip") | .id')
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > runtime.zip
+          echo "$DIGEST  runtime.zip" | shasum -a 256 -c -
+      - name: Assemble app and sign locally without Apple credentials
+        run: |
+          set -euo pipefail
+          test "$(node -p process.arch)" = "$ARCH"
+          curl --fail --location --retry 3 "https://github.com/electron/electron/releases/download/v45.8.2/electron-v45.8.2-darwin-$ARCH.zip" -o electron.zip
+          echo "$ELECTRON_SHA  electron.zip" | shasum -a 256 -c -
+          /usr/bin/ditto -x -k electron.zip shell
+          mkdir -p "$HOME/Applications"
+          app="$HOME/Applications/Folio.app"
+          test ! -e "$app"
+          mv shell/Electron.app "$app"
+          mv "$app/Contents/MacOS/Electron" "$app/Contents/MacOS/Folio"
+          /usr/bin/ditto -x -k runtime.zip "$app/Contents/Resources"
+          plist="$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleName Folio' -c 'Set :CFBundleDisplayName Folio' -c 'Set :CFBundleExecutable Folio' -c 'Set :CFBundleIdentifier local.tradefolio.desktop' -c "Set :CFBundleVersion $VERSION" -c "Set :CFBundleShortVersionString $VERSION" "$plist"
+          codesign --force --deep --sign - --timestamp=none "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          ditto -c -k --keepParent "$app" "Folio-$VERSION-mac-$ARCH.zip"
+      - name: Launch the package in a fresh profile and check its window
+        run: |
+          set -euo pipefail
+          bin="$HOME/Applications/Folio.app/Contents/MacOS/Folio"
+          "$bin" --user-data-dir="$RUNNER_TEMP/test-profile" --remote-debugging-port=9432 --disable-background-networking > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          trap 'tail -40 "$RUNNER_TEMP/app.log"; kill "$pid" || true' EXIT
+          node <<'JS'
+          const {setTimeout:delay}=require('node:timers/promises')
+          async function verify(){
+            for(let i=0;i<60;i++){
+              await delay(1000)
+              const targets=await fetch('http://127.0.0.1:9432/json/list').then(r=>r.json()).catch(()=>[])
+              const t=targets.find(x=>x.type==='page'&&x.url.endsWith('index.html'))
+              if(!t)continue
+              const ws=new WebSocket(t.webSocketDebuggerUrl)
+              const result=await new Promise((resolve,reject)=>{
+                ws.onopen=()=>ws.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{
+                  expression:"(async()=>[document.querySelector('.j-empty')!=null,window.folio.platform,(await window.folio.update('status')).current,typeof window.require])()",
+                  returnByValue:true,awaitPromise:true}}))
+                ws.onmessage=e=>resolve(JSON.parse(e.data)?.result?.result?.value)
+                ws.onerror=reject
+              })
+              ws.close()
+              if(result?.[0] && result[1]==='darwin' && result[2]===process.env.VERSION && result[3]==='undefined'){
+                console.log('PASS: rendered journal, version, sandbox',result)
+                return
+              }
+            }
+            throw Error('Journal unavailable')
+          }
+          verify().catch(e=>{console.error(e);process.exitCode=1})
+          JS
+      - name: Attach verified app to the staging draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT" --jq 'select(.draft==true) | .tag_name')
+          [[ "$tag" == build-* ]]
+          asset="Folio-$VERSION-mac-$ARCH.zip"
+          shasum -a 256 "$asset"
+          gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY"
+
