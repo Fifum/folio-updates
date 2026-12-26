@@ -1,0 +1,111 @@
+name: Verify the published update on disposable Macs
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+      arm64:
+        required: true
+        type: string
+      x64:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  update:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ inputs.version }}
+      ARCH: ${{ matrix.arch }}
+      SHA: ${{ inputs[matrix.arch] }}
+    steps:
+      - name: Install an isolated earlier-version fixture using the published app
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$(node -p process.arch)" = "$ARCH"
+          mkdir -p "$HOME/Applications"
+          current="$HOME/Applications/Folio.app"
+          test ! -e "$current"
+          curl --retry 3 -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/Folio-$VERSION-mac-$ARCH.zip" -o package.zip
+          echo "$SHA  package.zip" | shasum -a 256 -c -
+          ditto -x -k package.zip "$HOME/Applications"
+          codesign --verify --deep --strict "$current"
+          # This fixture changes only the advertised version of the disposable copy.
+          python3 - "$current/Contents/Resources/app.asar" <<'PY'
+          import json,struct,sys,os,pathlib
+          f=pathlib.Path(sys.argv[1])
+          data=bytearray(f.read_bytes())
+          _,size,_,length=struct.unpack_from('<IIII',data)
+          p=json.loads(data[16:16+length])['files']['package.json']
+          offset=8+size+int(p['offset'])
+          block=data[offset:offset+p['size']]
+          version=os.environ['VERSION']
+          assert json.loads(block)['version']==version
+          old=b'"version": "'+version.encode()+b'"'
+          new=b'"version": "0.0.0"'
+          assert block.count(old)==1 and len(new)<=len(old)
+          data[offset:offset+len(block)]=block.replace(old,new.ljust(len(old)))
+          f.write_bytes(data)
+          PY
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.0' -c 'Set :CFBundleVersion 0.0.0' "$current/Contents/Info.plist"
+          codesign --force --deep --sign - --timestamp=none "$current"
+      - name: Wait for discovery, click download, install and verify restart
+        run: |
+          set -euo pipefail
+          current="$HOME/Applications/Folio.app"
+          "$current/Contents/MacOS/Folio" --remote-debugging-port=9444 > "$RUNNER_TEMP/old.log" 2>&1 &
+          pid=$!
+          trap 'tail -15 "$RUNNER_TEMP/old.log"; find "$HOME/Applications" -name install.log -exec tail -15 {} \;' EXIT
+          node <<'JS'
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms))
+          async function press(){
+            for(let i=0;i<200;i++){
+              await sleep(1000)
+              const targets=await fetch('http://127.0.0.1:9444/json/list').then(r=>r.json()).catch(()=>[])
+              const page=targets.find(t=>t.type==='page'&&t.url.endsWith('index.html'))
+              if(!page) continue
+              const ws=new WebSocket(page.webSocketDebuggerUrl)
+              const result=await new Promise((ok,no)=>{
+                ws.onopen=()=>ws.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{
+                  expression:"(async()=>{const s=await window.folio.update('status');const b=document.querySelector('.update-trigger');if(s.phase==='available'&&!document.querySelector('dialog[open]'))b?.click();const a=s.phase==='available'?'download':s.phase==='ready'?'install':'';const btn=a&&document.querySelector('[data-command='+a+']'); if(btn&&!btn.disabled){btn.click();return [s.current,s.phase,a]}return [s.current,s.phase]})()",
+                  awaitPromise:true,returnByValue:true}}))
+                ws.onmessage=e=>ok(JSON.parse(e.data)?.result?.result?.value)
+                ws.onerror=no
+              })
+              ws.close()
+              console.log(result)
+              if(!result)continue
+              if(result[0]!=='0.0.0'||['error','manual','latest'].includes(result[1]))throw Error('Unexpected state')
+              if(result[2]==='install')return
+            }
+            throw Error('No installation')
+          }
+          press().catch(e=>{console.error(e);process.exitCode=1})
+          JS
+          for i in {1..90}; do
+            if ! kill -0 "$pid" 2>/dev/null && pgrep -x Folio >/dev/null; then
+              sleep 4
+              pgrep -x Folio
+              test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$current/Contents/Info.plist")" = "$VERSION"
+              codesign --verify --deep --strict "$current"
+              previous=$(find "$HOME/Applications" -path '*/Previous/Folio.app/Contents/Info.plist' | head -1)
+              test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$previous")" = '0.0.0'
+              echo "PASS: automatic discovery, download, replacement, restart and previous copy on $ARCH"
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
