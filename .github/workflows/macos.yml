@@ -107,5 +107,9 @@ jobs:
           [[ "$tag" == build-* ]]
           asset="Folio-$VERSION-mac-$ARCH.zip"
           shasum -a 256 "$asset"
+          if gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT" --jq '.assets[].name' | grep -Fxq "$asset"; then
+            echo "A parallel run already staged this architecture. Keeping the original package."
+            exit 0
+          fi
           gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY"
 
