@@ -23,23 +23,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: ${{ fromJSON(inputs.arm_retry && '["arm64"]' || '["arm64","x64"]') }}
         include:
-          - os: ${{ inputs.arm_retry && 'macos-26' || 'macos-15' }}
-            arch: arm64
+          - arch: arm64
+            os: ${{ inputs.arm_retry && 'macos-26' || 'macos-15' }}
             sha: 4b70082b29acbb746d1a0d4f20290ca7f988f2c07a29a2082b2b3b88bac79b1e
-          - os: macos-15-intel
-            arch: x64
-            sha: 5f24b6b10fdc4c40ca1ff4927cc4f7f29a3743f63230a4970d10c282f5b8ab2f
-        exclude:
-          - arch: ${{ inputs.arm_retry && 'x64' || 'none' }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os || 'macos-15-intel' }}
     timeout-minutes: 12
     env:
       VERSION: ${{ inputs.version }}
       DRAFT: ${{ inputs.draft }}
       DIGEST: ${{ inputs.digest }}
       ARCH: ${{ matrix.arch }}
-      ELECTRON_SHA: ${{ matrix.sha }}
+      ELECTRON_SHA: ${{ matrix.sha || '5f24b6b10fdc4c40ca1ff4927cc4f7f29a3743f63230a4970d10c282f5b8ab2f' }}
     steps:
       - name: Fetch compiled resources from the staging draft
         env:
